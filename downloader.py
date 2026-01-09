@@ -10,32 +10,36 @@ import yfinance as yf
 
 
 def get_xetra_master_list():
-    # New URL as of late 2025
-    url = "https://www.cashmarket.deutsche-boerse.com/resource/blob/1528/b52ea43a2edac92e8283d40645d1c076/data/t7-xetr-allTradableInstruments.csv"
+    # Check if all_tickers.csv already exists
+    if os.path.isfile("all_tickers.csv"):
+        print("Loading ticker data from existing file...")
+        df = pd.read_csv("all_tickers.csv")
+    else:
+        # New URL as of late 2025
+        url = "https://www.cashmarket.deutsche-boerse.com/resource/blob/1528/b52ea43a2edac92e8283d40645d1c076/data/t7-xetr-allTradableInstruments.csv"
+        # Essential: Include a User-Agent to avoid the 503 error
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        }
 
-    # Essential: Include a User-Agent to avoid the 503 error
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-    }
+        try:
+            response = requests.get(url, headers=headers, timeout=15)
+            response.raise_for_status()  # Check for errors
 
-    try:
-        response = requests.get(url, headers=headers, timeout=15)
-        response.raise_for_status()  # Check for errors
+            # Xetra files usually have 2-3 lines of header/disclaimer text
+            # and use ';' as a separator.
+            df = pd.read_csv(io.StringIO(response.text), sep=';', skiprows=2)
 
-        # Xetra files usually have 2-3 lines of header/disclaimer text
-        # and use ';' as a separator.
-        df = pd.read_csv(io.StringIO(response.text), sep=';', skiprows=2)
+            df.to_csv("all_tickers.csv")  # Save the data to CSV file for future use
+        except requests.exceptions.HTTPError as e:
+            print(f"Server error: {e}. The URL might have changed again.")
+        except Exception as e:
+            print(f"An error occurred: {e}")
+            return None
 
-        df.to_csv("all_tickers.csv")
-        # Clean up columns (they often have trailing spaces)
-        df.columns = df.columns.str.strip()
-        return (df[df['Instrument Type'] == 'ETF']['Mnemonic'] + ".DE").unique().tolist()
-
-    except requests.exceptions.HTTPError as e:
-        print(f"Server error: {e}. The URL might have changed again.")
-    except Exception as e:
-        print(f"An error occurred: {e}")
-    return None
+    # Clean up columns (they often have trailing spaces) and return the ticker list
+    df.columns = df.columns.str.strip()
+    return (df[df['Instrument Type'] == 'ETF']['Mnemonic'] + ".DE").unique().tolist()
 
 
 def cleanup_failed_downloads(output_dir, min_rows=5):
@@ -67,7 +71,7 @@ def cleanup_failed_downloads(output_dir, min_rows=5):
     return cleaned_tickers
 
 
-def download_xetra_etfs(output_dir="xetra_etf_data", period="max"):
+def download_xetra_etfs(output_dir="xetra_etf_data", period="5y"):
     Path(output_dir).mkdir(parents=True, exist_ok=True)
 
     # 1. Fetch the master list from XETRA
@@ -100,6 +104,8 @@ def download_xetra_etfs(output_dir="xetra_etf_data", period="max"):
             data = yf.download(ticker, period=period, interval="1d", progress=False)
 
             if not data.empty:
+                if isinstance(data.columns, pd.MultiIndex):
+                    data.columns = data.columns.droplevel(1)
                 data.to_csv(os.path.join(output_dir, f"{ticker}.csv"))
                 print("Success.")
             else:
