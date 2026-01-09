@@ -13,96 +13,121 @@ The following script calculates a Performance Rating (0–100) by combining thre
 """
 
 def calculate_performance_rating(csv_path):
-    """
-    Analyzes a CSV file to provide performance metrics and a final score.
-    Returns a dictionary of results.
-    """
     try:
-        # 1. Load data
         df = pd.read_csv(csv_path, index_col='Date', parse_dates=True)
-        if df.empty or len(df) < 250:  # Skip if not enough data
+        if df.empty or len(df) < 250:
             return None
 
         close = df['Close']
         ticker = Path(csv_path).stem
+        score = 0.0
 
         def get_stats(data, years):
-            # 1. Determine the available time range
             end_date = data.index.max()
             target_start_date = end_date - pd.DateOffset(years=years)
             earliest_available = data.index.min()
-
-            # "Use as much as possible": If the ticker is younger than 'years',
-            # start from its first day.
             actual_start_date = max(target_start_date, earliest_available)
 
-            # 2. Slice the dataframe
             subset = data.loc[actual_start_date:end_date]
-
-            # 3. Calculate actual time delta in years
-            # We use 365.25 to account for leap years
             actual_days = (subset.index.max() - subset.index.min()).days
             precise_years = actual_days / 365.25
 
-            # Safety check: avoid division by zero or meaningless 1-day ranges
-            if precise_years < (7 / 365.25):  # Minimum 1 week of data
+            if precise_years < (7 / 365.25):
                 return None
 
+            # --- Unit Purchase Calculation ---
             start_price = subset.iloc[0]
             end_price = subset.iloc[-1]
 
-            # 4. CAGR Calculation adjusted for precise duration
+            # Standard Metrics
             cagr = (end_price / start_price) ** (1 / precise_years) - 1
+            daily_returns = subset.pct_change(fill_method=None).dropna()
+            volatility = daily_returns.std() * np.sqrt(252)
+            sharpe = (cagr - 0.02) / volatility if volatility > 0 else 0
 
-            # 5. Sharpe Ratio (Annualized)
-            daily_returns = subset.pct_change().dropna()
-            if not daily_returns.empty:
-                volatility = daily_returns.std() * np.sqrt(252)
-                sharpe = (cagr - 0.02) / volatility if volatility > 0 else 0
+            monthly_returns = subset.resample('ME').last().pct_change(fill_method=None).dropna()
+            worst_month = monthly_returns.min() if not monthly_returns.empty else 0
+
+            # Underwater logic
+            is_below = subset < start_price
+            streaks = (is_below != is_below.shift()).cumsum()
+            if not is_below[is_below].empty:
+                streak_durations = subset[is_below].groupby(streaks[is_below]).apply(
+                    lambda x: (x.index.max() - x.index.min()).days
+                )
+                max_underwater_days = streak_durations.max()
             else:
-                volatility, sharpe = 0, 0
-
-            # 6. Max Drawdown
-            roll_max = subset.cummax()
-            drawdown = (subset - roll_max) / roll_max
-            max_dd = drawdown.min()
+                max_underwater_days = 0
 
             return {
                 "cagr": cagr,
                 "sharpe": sharpe,
-                "max_dd": max_dd,
-                "actual_years": round(precise_years, 2)
+                "worst_month": worst_month,
+                "max_underwater_days": max_underwater_days,
+                "is_negative": end_price < start_price,
+                "cost_basis": round(start_price, 2),
+                "final_value": round(end_price, 2)
             }
 
         stats_1y = get_stats(close, 1)
         stats_5y = get_stats(close, 5)
 
-        # 2. Rating Logic (0 - 100)
-        # We weight: 40% 5y Sharpe, 30% 1y Sharpe, 30% 5y CAGR
-        if stats_5y:
-            # Normalize metrics to a 0-100 scale
-            # (Rough benchmarks: Sharpe > 1.0 is great, CAGR > 12% is strong)
-            score = (
-                    np.clip(stats_5y['sharpe'] * 35, 0, 40) +  # High Sharpe 5y
-                    np.clip(stats_1y['sharpe'] * 25, 0, 30) +  # High Sharpe 1y
-                    np.clip(stats_5y['cagr'] * 200, 0, 30)  # High CAGR 5y
-            )
-        else:
-            score = 0  # Not enough history for a full rating
+        # --- 1. GROWTH & EFFICIENCY SCORE (Max 80) ---
+        # Benchmarks: Sharpe 1.2+ is elite (35pts), CAGR 15%+ is strong (25pts)
+        s5y_score = np.clip(stats_5y['sharpe'] * 28, 0, 35)
+        c5y_score = np.clip(stats_5y['cagr'] * 166, 0, 25)
+
+        # 1Y Momentum (Simplified blend of Sharpe and CAGR)
+        s1y_score = np.clip(stats_1y['sharpe'] * 10, 0, 10)
+        c1y_score = np.clip(stats_1y['cagr'] * 50, 0, 10)
+
+        base_score = s5y_score + c5y_score + s1y_score + c1y_score
+
+        # --- 2. RESILIENCE SCORE (Max 20) ---
+        # Start with 20 points and deduct for "bad behavior"
+        resilience_points = 20
+
+        # Penalty for Stagnation (Time Underwater)
+        # Deduct 5 points if spent > 60 days below starting price in 5Y
+        if stats_5y['max_underwater_days'] > 60:
+            resilience_points -= 10
+        elif stats_5y['max_underwater_days'] > 30:
+            resilience_points -= 5
+
+        # Penalty for Tail Risk (Worst Month)
+        # Deduct based on how far below -10% the worst month went
+        if stats_5y['worst_month'] < -0.10:
+            tail_penalty = abs(stats_5y['worst_month'] + 0.10) * 50
+            resilience_points -= min(tail_penalty, 10)
+
+        # --- 3. HARD PENALTIES (Force Multipliers) ---
+        final_score = base_score + max(resilience_points, 0)
+
+        # Capital Erosion: If you haven't even broken even in 5 years, slash score by 50%
+        if stats_5y['is_negative']:
+            final_score *= 0.5
+
+        # Final Floor/Ceiling
+        final_score = np.clip(final_score, 0, 100)
 
         return {
             "Ticker": ticker,
-            "Rating": round(score, 1),
-            "Ret_1Y": f"{stats_1y['cagr']:.1%}" if stats_1y else "N/A",
-            "Ret_5Y": f"{stats_5y['cagr']:.1%}" if stats_5y else "N/A",
-            "Sharpe_5Y": round(stats_5y['sharpe'], 2) if stats_5y else "N/A",
-            "MaxDD_5Y": f"{stats_5y['max_dd']:.1%}" if stats_5y else "N/A",
+            "Rating": round(final_score, 1),
+            "Cost_Start_5Y": stats_5y['cost_basis'],
+            "Cost_Start_1Y": stats_1y['cost_basis'],
+            "Value_End": stats_5y['final_value'],
+            "Ret_1Y": f"{stats_1y['final_value']/stats_1y['cost_basis']:.1%}",
+            "Ret_5Y": f"{stats_5y['final_value']/stats_5y['cost_basis']:.1%}",
+            "1Y_CAGR": f"{stats_1y['cagr']:.1%}",
+            "1Y_Sharpe": round(stats_1y['sharpe'], 2),
+            "5Y_CAGR": f"{stats_5y['cagr']:.1%}",
+            "5Y_Sharpe": round(stats_5y['sharpe'], 2),
+            "Max_Underwater_5Y": f"{stats_5y['max_underwater_days']} days",
+            "Worst_Month_Drop": f"{stats_5y['worst_month']:.1%}"
         }
-
     except Exception as e:
         print(f"Error processing {csv_path}: {e}")
         return None
-
 
 def scan_directory(directory):
     results = []
@@ -129,7 +154,7 @@ def scan_directory(directory):
                 print(f"Processed {file_count} files out of {total_files}")
 
     # Sort by Rating descending
-    report = pd.DataFrame(results).sort_values(by=["Rating", "Ret_5Y", "Ret_1Y"], ascending=False)
+    report = pd.DataFrame(results).sort_values(by=["Rating", "Ret_5Y"], ascending=False)
 
     print("Directory scanning complete.")
     return report
@@ -146,4 +171,5 @@ if __name__ == "__main__":
     pd.set_option('display.width', None)
 
     results_df = scan_directory("xetra_etf_data")
+    results_df.to_csv('performance_results.csv', index=False)
     print(results_df.head(50)) # See your top 10 rated ETFs
